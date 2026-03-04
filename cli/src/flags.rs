@@ -42,6 +42,7 @@ pub struct Config {
     pub confirm_actions: Option<String>,
     pub confirm_interactive: Option<bool>,
     pub native: Option<bool>,
+    pub target_url: Option<String>,
 }
 
 impl Config {
@@ -84,6 +85,7 @@ impl Config {
             confirm_actions: other.confirm_actions.or(self.confirm_actions),
             confirm_interactive: other.confirm_interactive.or(self.confirm_interactive),
             native: other.native.or(self.native),
+            target_url: other.target_url.or(self.target_url),
         }
     }
 }
@@ -141,6 +143,7 @@ fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--headers",
         "--executable-path",
         "--cdp",
+        "--target-url",
         "--extension",
         "--profile",
         "--state",
@@ -236,6 +239,7 @@ pub struct Flags {
     pub confirm_actions: Option<String>,
     pub confirm_interactive: bool,
     pub native: bool,
+    pub target_url: Option<String>,
 
     // Track which launch-time options were explicitly passed via CLI
     // (as opposed to being set only via environment variables)
@@ -342,6 +346,9 @@ pub fn parse_flags(args: &[String]) -> Flags {
         confirm_interactive: env_var_is_truthy("AGENT_BROWSER_CONFIRM_INTERACTIVE")
             || config.confirm_interactive.unwrap_or(false),
         native: env_var_is_truthy("AGENT_BROWSER_NATIVE") || config.native.unwrap_or(false),
+        target_url: env::var("AGENT_BROWSER_TARGET_URL")
+            .ok()
+            .or(config.target_url),
         cli_executable_path: false,
         cli_extensions: false,
         cli_profile: false,
@@ -416,6 +423,12 @@ pub fn parse_flags(args: &[String]) -> Flags {
             "--cdp" => {
                 if let Some(s) = args.get(i + 1) {
                     flags.cdp = Some(s.clone());
+                    i += 1;
+                }
+            }
+            "--target-url" => {
+                if let Some(s) = args.get(i + 1) {
+                    flags.target_url = Some(s.clone());
                     i += 1;
                 }
             }
@@ -610,6 +623,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
         "--headers",
         "--executable-path",
         "--cdp",
+        "--target-url",
         "--extension",
         "--profile",
         "--state",

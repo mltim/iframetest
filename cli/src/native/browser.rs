@@ -111,6 +111,11 @@ pub struct BrowserManager {
     pages: Vec<PageInfo>,
     active_page_index: usize,
     default_timeout_ms: u64,
+    /// Session ID for the top-level page target. When connected to an iframe
+    /// target via --target-url, some CDP commands (e.g. Page.captureScreenshot)
+    /// can only run on a top-level target. This stores that session so we can
+    /// fall back to it.
+    top_level_session_id: Option<String>,
 }
 
 impl BrowserManager {
@@ -139,9 +144,10 @@ impl BrowserManager {
             pages: Vec::new(),
             active_page_index: 0,
             default_timeout_ms: 25_000,
+            top_level_session_id: None,
         };
 
-        manager.discover_and_attach_targets().await?;
+        manager.discover_and_attach_targets(None).await?;
 
         let session_id = manager.active_session_id()?.to_string();
 
@@ -192,7 +198,7 @@ impl BrowserManager {
         Ok(manager)
     }
 
-    pub async fn connect_cdp(url: &str) -> Result<Self, String> {
+    pub async fn connect_cdp(url: &str, target_url: Option<&str>) -> Result<Self, String> {
         let ws_url = resolve_cdp_url(url).await?;
         let client = CdpClient::connect(&ws_url).await?;
         let mut manager = Self {
@@ -201,18 +207,19 @@ impl BrowserManager {
             pages: Vec::new(),
             active_page_index: 0,
             default_timeout_ms: 10_000,
+            top_level_session_id: None,
         };
 
-        manager.discover_and_attach_targets().await?;
+        manager.discover_and_attach_targets(target_url).await?;
         Ok(manager)
     }
 
     pub async fn connect_auto() -> Result<Self, String> {
         let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        Self::connect_cdp(&ws_url, None).await
     }
 
-    async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
+    async fn discover_and_attach_targets(&mut self, target_url: Option<&str>) -> Result<(), String> {
         self.client
             .send_command_typed::<_, Value>(
                 "Target.setDiscoverTargets",
@@ -226,47 +233,36 @@ impl BrowserManager {
             .send_command_typed("Target.getTargets", &json!({}), None)
             .await?;
 
-        let page_targets: Vec<TargetInfo> = result
-            .target_infos
-            .into_iter()
-            .filter(|t| t.target_type == "page" && !t.url.is_empty())
-            .collect();
+        let all_targets = result.target_infos;
 
-        if page_targets.is_empty() {
-            // Create a new tab
-            let result: CreateTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.createTarget",
-                    &CreateTargetParams {
-                        url: "about:blank".to_string(),
-                    },
-                    None,
-                )
-                .await?;
+        // If target_url is specified, filter by URL pattern and include iframe targets.
+        // Also attach to a top-level page target for commands that require it (e.g. screenshot).
+        if let Some(url_pattern) = target_url {
+            let pattern_lower = url_pattern.to_lowercase();
 
-            let attach_result: AttachToTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.attachToTarget",
-                    &AttachToTargetParams {
-                        target_id: result.target_id.clone(),
-                        flatten: true,
-                    },
-                    None,
-                )
-                .await?;
+            let matched: Vec<&TargetInfo> = all_targets
+                .iter()
+                .filter(|t| {
+                    let is_valid_type = t.target_type == "page" || t.target_type == "iframe";
+                    let matches_url = t.url.to_lowercase().contains(&pattern_lower);
+                    is_valid_type && !t.url.is_empty() && matches_url
+                })
+                .collect();
 
-            self.pages.push(PageInfo {
-                target_id: result.target_id,
-                session_id: attach_result.session_id.clone(),
-                url: "about:blank".to_string(),
-                title: String::new(),
-            });
-            self.active_page_index = 0;
-            self.enable_domains(&attach_result.session_id).await?;
-        } else {
-            for target in &page_targets {
+            if matched.is_empty() {
+                let available: Vec<String> = all_targets
+                    .iter()
+                    .map(|t| format!("[{}] {}", t.target_type, t.url))
+                    .collect();
+                return Err(format!(
+                    "No target found matching URL pattern '{}'. Available targets:\n  {}",
+                    url_pattern,
+                    available.join("\n  ")
+                ));
+            }
+
+            // Attach to each matched target
+            for target in &matched {
                 let attach_result: AttachToTargetResult = self
                     .client
                     .send_command_typed(
@@ -287,9 +283,104 @@ impl BrowserManager {
                 });
             }
 
+            // If any matched target is an iframe, also attach to a top-level page
+            // for commands that require it (e.g. Page.captureScreenshot)
+            let has_iframe = matched.iter().any(|t| t.target_type == "iframe");
+            if has_iframe {
+                if let Some(page_target) = all_targets
+                    .iter()
+                    .find(|t| t.target_type == "page" && !t.url.is_empty())
+                {
+                    let attach_result: AttachToTargetResult = self
+                        .client
+                        .send_command_typed(
+                            "Target.attachToTarget",
+                            &AttachToTargetParams {
+                                target_id: page_target.target_id.clone(),
+                                flatten: true,
+                            },
+                            None,
+                        )
+                        .await?;
+
+                    // Enable Page domain on the top-level target for screenshot
+                    let _ = self
+                        .client
+                        .send_command_no_params("Page.enable", Some(&attach_result.session_id))
+                        .await;
+
+                    self.top_level_session_id = Some(attach_result.session_id);
+                }
+            }
+
             self.active_page_index = 0;
             let session_id = self.pages[0].session_id.clone();
             self.enable_domains(&session_id).await?;
+        } else {
+            // Default behavior: only include page targets
+            let page_targets: Vec<TargetInfo> = all_targets
+                .into_iter()
+                .filter(|t| t.target_type == "page" && !t.url.is_empty())
+                .collect();
+
+            if page_targets.is_empty() {
+                let result: CreateTargetResult = self
+                    .client
+                    .send_command_typed(
+                        "Target.createTarget",
+                        &CreateTargetParams {
+                            url: "about:blank".to_string(),
+                        },
+                        None,
+                    )
+                    .await?;
+
+                let attach_result: AttachToTargetResult = self
+                    .client
+                    .send_command_typed(
+                        "Target.attachToTarget",
+                        &AttachToTargetParams {
+                            target_id: result.target_id.clone(),
+                            flatten: true,
+                        },
+                        None,
+                    )
+                    .await?;
+
+                self.pages.push(PageInfo {
+                    target_id: result.target_id,
+                    session_id: attach_result.session_id.clone(),
+                    url: "about:blank".to_string(),
+                    title: String::new(),
+                });
+                self.active_page_index = 0;
+                self.enable_domains(&attach_result.session_id).await?;
+            } else {
+                for target in &page_targets {
+                    let attach_result: AttachToTargetResult = self
+                        .client
+                        .send_command_typed(
+                            "Target.attachToTarget",
+                            &AttachToTargetParams {
+                                target_id: target.target_id.clone(),
+                                flatten: true,
+                            },
+                            None,
+                        )
+                        .await?;
+
+                    self.pages.push(PageInfo {
+                        target_id: target.target_id.clone(),
+                        session_id: attach_result.session_id.clone(),
+                        url: target.url.clone(),
+                        title: target.title.clone(),
+                    });
+                }
+
+                self.active_page_index = 0;
+                let session_id = self.pages[0].session_id.clone();
+                self.enable_domains(&session_id).await?;
+            }
         }
 
         Ok(())
@@ -317,6 +408,16 @@ impl BrowserManager {
             .get(self.active_page_index)
             .map(|p| p.session_id.as_str())
             .ok_or_else(|| "No active page".to_string())
+    }
+
+    /// Returns the session ID for the top-level page target, if available.
+    /// Falls back to the active session if no separate top-level target was attached.
+    pub fn top_level_session_id(&self) -> Result<&str, String> {
+        if let Some(ref id) = self.top_level_session_id {
+            Ok(id.as_str())
+        } else {
+            self.active_session_id()
+        }
     }
 
     pub async fn navigate(&mut self, url: &str, wait_until: WaitUntil) -> Result<Value, String> {

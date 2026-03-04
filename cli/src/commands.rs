@@ -940,11 +940,58 @@ pub fn parse_command(args: &[String], flags: &Flags) -> Result<Value, ParseError
             if rest.first().copied() == Some("main") {
                 Ok(json!({ "id": id, "action": "mainframe" }))
             } else {
-                let sel = rest.first().ok_or_else(|| ParseError::MissingArguments {
-                    context: "frame".to_string(),
-                    usage: "frame <selector|main>",
-                })?;
-                Ok(json!({ "id": id, "action": "frame", "selector": sel }))
+                // Check for --name or --url flags
+                let mut name: Option<&str> = None;
+                let mut url: Option<&str> = None;
+                let mut selector: Option<&str> = None;
+                let mut i = 0;
+                while i < rest.len() {
+                    match rest[i] {
+                        "--name" => {
+                            if let Some(v) = rest.get(i + 1) {
+                                name = Some(*v);
+                                i += 2;
+                            } else {
+                                return Err(ParseError::MissingArguments {
+                                    context: "frame --name".to_string(),
+                                    usage: "frame --name <frame-name>",
+                                });
+                            }
+                        }
+                        "--url" => {
+                            if let Some(v) = rest.get(i + 1) {
+                                url = Some(*v);
+                                i += 2;
+                            } else {
+                                return Err(ParseError::MissingArguments {
+                                    context: "frame --url".to_string(),
+                                    usage: "frame --url <url-pattern>",
+                                });
+                            }
+                        }
+                        arg if !arg.starts_with("--") => {
+                            selector = Some(arg);
+                            i += 1;
+                        }
+                        _ => {
+                            i += 1;
+                        }
+                    }
+                }
+
+                // Build command based on what was provided
+                if let Some(n) = name {
+                    Ok(json!({ "id": id, "action": "frame", "name": n }))
+                } else if let Some(u) = url {
+                    Ok(json!({ "id": id, "action": "frame", "url": u }))
+                } else if let Some(s) = selector {
+                    Ok(json!({ "id": id, "action": "frame", "selector": s }))
+                } else {
+                    Err(ParseError::MissingArguments {
+                        context: "frame".to_string(),
+                        usage: "frame <selector|main> | frame --name <name> | frame --url <pattern>",
+                    })
+                }
             }
         }
 

@@ -63,6 +63,10 @@ impl RefMap {
     pub fn set_next_ref_num(&mut self, n: usize) {
         self.next_ref = n;
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &RefEntry)> {
+        self.map.iter()
+    }
 }
 
 pub fn parse_ref(input: &str) -> Option<String> {

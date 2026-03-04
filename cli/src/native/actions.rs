@@ -728,7 +728,8 @@ async fn auto_launch(state: &mut DaemonState) -> Result<(), String> {
     let options = launch_options_from_env();
 
     if let Ok(cdp) = env::var("AGENT_BROWSER_CDP") {
-        let mgr = BrowserManager::connect_cdp(&cdp).await?;
+        let target_url = env::var("AGENT_BROWSER_TARGET_URL").ok();
+        let mgr = BrowserManager::connect_cdp(&cdp, target_url.as_deref()).await?;
         state.browser = Some(mgr);
         state.subscribe_to_browser_events();
         try_auto_restore_state(state).await;
@@ -831,6 +832,7 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         .unwrap_or(true);
     let cdp_url = cmd.get("cdpUrl").and_then(|v| v.as_str());
     let cdp_port = cmd.get("cdpPort").and_then(|v| v.as_u64());
+    let target_url = cmd.get("targetUrl").and_then(|v| v.as_str());
     let auto_connect = cmd
         .get("autoConnect")
         .and_then(|v| v.as_bool())
@@ -892,13 +894,13 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     )?;
 
     if let Some(url) = cdp_url {
-        state.browser = Some(BrowserManager::connect_cdp(url).await?);
+        state.browser = Some(BrowserManager::connect_cdp(url, target_url).await?);
         state.subscribe_to_browser_events();
         return Ok(json!({ "launched": true }));
     }
 
     if let Some(port) = cdp_port {
-        state.browser = Some(BrowserManager::connect_cdp(&port.to_string()).await?);
+        state.browser = Some(BrowserManager::connect_cdp(&port.to_string(), target_url).await?);
         state.subscribe_to_browser_events();
         return Ok(json!({ "launched": true }));
     }
@@ -919,7 +921,7 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
             }
             _ => {
                 let (ws_url, provider_session) = providers::connect_provider(provider).await?;
-                match BrowserManager::connect_cdp(&ws_url).await {
+                match BrowserManager::connect_cdp(&ws_url, target_url).await {
                     Ok(mgr) => {
                         state.browser = Some(mgr);
                         state.subscribe_to_browser_events();
@@ -1324,7 +1326,11 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         }
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    // Use the top-level session for screenshot since Page.captureScreenshot
+    // requires a top-level target (not an iframe target)
+    let screenshot_session_id = mgr.top_level_session_id()?.to_string();
+    // Use the active session for DOM operations (annotate overlay injection)
+    let active_session_id = mgr.active_session_id()?.to_string();
 
     let format = cmd
         .get("format")
@@ -1332,6 +1338,103 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
         .and_then(|v| v.as_str())
         .unwrap_or("png")
         .to_string();
+
+    let annotate = cmd
+        .get("annotate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // If annotate is requested, inject overlay labels onto interactive elements
+    let mut annotations: Vec<Value> = Vec::new();
+    if annotate {
+        // Collect bounding boxes for all refs
+        let mut items: Vec<Value> = Vec::new();
+        for (ref_id, entry) in state.ref_map.iter() {
+            let num: usize = ref_id.strip_prefix('e').and_then(|s| s.parse().ok()).unwrap_or(0);
+            if num == 0 {
+                continue;
+            }
+            if let Ok(bbox) = super::element::get_element_bounding_box(
+                &mgr.client,
+                &active_session_id,
+                &state.ref_map,
+                &format!("@{}", ref_id),
+            )
+            .await
+            {
+                let x = bbox.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = bbox.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let w = bbox.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let h = bbox.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if w > 0.0 && h > 0.0 {
+                    items.push(json!({
+                        "number": num,
+                        "x": x.round() as i64,
+                        "y": y.round() as i64,
+                        "width": w.round() as i64,
+                        "height": h.round() as i64,
+                    }));
+                    annotations.push(json!({
+                        "ref": ref_id,
+                        "number": num,
+                        "role": entry.role,
+                        "name": entry.name,
+                        "box": {
+                            "x": x.round() as i64,
+                            "y": y.round() as i64,
+                            "width": w.round() as i64,
+                            "height": h.round() as i64,
+                        }
+                    }));
+                }
+            }
+        }
+
+        items.sort_by_key(|v| v.get("number").and_then(|n| n.as_u64()).unwrap_or(0));
+        annotations.sort_by_key(|v| v.get("number").and_then(|n| n.as_u64()).unwrap_or(0));
+
+        if !items.is_empty() {
+            let items_json = serde_json::to_string(&items).unwrap_or_default();
+            let inject_js = format!(
+                r#"(() => {{
+                    var items = {items_json};
+                    var id = '__agent_browser_annotations__';
+                    var sx = window.scrollX || 0;
+                    var sy = window.scrollY || 0;
+                    var c = document.createElement('div');
+                    c.id = id;
+                    c.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647;';
+                    for (var i = 0; i < items.length; i++) {{
+                        var it = items[i];
+                        var dx = it.x + sx;
+                        var dy = it.y + sy;
+                        var b = document.createElement('div');
+                        b.style.cssText = 'position:absolute;left:' + dx + 'px;top:' + dy + 'px;width:' + it.width + 'px;height:' + it.height + 'px;border:2px solid rgba(255,0,0,0.8);box-sizing:border-box;pointer-events:none;';
+                        var l = document.createElement('div');
+                        l.textContent = String(it.number);
+                        var labelTop = dy < 14 ? '2px' : '-14px';
+                        l.style.cssText = 'position:absolute;top:' + labelTop + ';left:-2px;background:rgba(255,0,0,0.9);color:#fff;font:bold 11px/14px monospace;padding:0 4px;border-radius:2px;white-space:nowrap;';
+                        b.appendChild(l);
+                        c.appendChild(b);
+                    }}
+                    document.body.appendChild(c);
+                }})()"#
+            );
+
+            let _ = mgr
+                .client
+                .send_command_typed::<_, Value>(
+                    "Runtime.evaluate",
+                    &super::cdp::types::EvaluateParams {
+                        expression: inject_js,
+                        return_by_value: Some(true),
+                        await_promise: Some(false),
+                    },
+                    Some(&active_session_id),
+                )
+                .await;
+        }
+    }
 
     let options = ScreenshotOptions {
         selector: cmd
@@ -1351,9 +1454,32 @@ async fn handle_screenshot(cmd: &Value, state: &mut DaemonState) -> Result<Value
     };
 
     let (path, _base64) =
-        screenshot::take_screenshot(&mgr.client, &session_id, &state.ref_map, &options).await?;
+        screenshot::take_screenshot(&mgr.client, &screenshot_session_id, &state.ref_map, &options)
+            .await?;
 
-    Ok(json!({ "path": path }))
+    // Remove overlay after screenshot
+    if annotate {
+        let _ = mgr
+            .client
+            .send_command_typed::<_, Value>(
+                "Runtime.evaluate",
+                &super::cdp::types::EvaluateParams {
+                    expression:
+                        "(() => { var el = document.getElementById('__agent_browser_annotations__'); if (el) el.remove(); })()"
+                            .to_string(),
+                    return_by_value: Some(true),
+                    await_promise: Some(false),
+                },
+                Some(&active_session_id),
+            )
+            .await;
+    }
+
+    if annotate && !annotations.is_empty() {
+        Ok(json!({ "path": path, "annotations": annotations }))
+    } else {
+        Ok(json!({ "path": path }))
+    }
 }
 
 async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -4081,7 +4207,7 @@ async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value
 
 async fn handle_diff_screenshot(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-    let session_id = mgr.active_session_id()?.to_string();
+    let session_id = mgr.top_level_session_id()?.to_string();
     let baseline_path = cmd
         .get("baseline")
         .and_then(|v| v.as_str())

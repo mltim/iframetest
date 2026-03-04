@@ -1257,7 +1257,7 @@ export class BrowserManager {
     }
 
     if (cdpEndpoint) {
-      await this.connectViaCDP(cdpEndpoint);
+      await this.connectViaCDP(cdpEndpoint, { targetUrl: options.targetUrl });
       return;
     }
 
@@ -1494,7 +1494,7 @@ export class BrowserManager {
    */
   private async connectViaCDP(
     cdpEndpoint: string | undefined,
-    options?: { timeout?: number }
+    options?: { timeout?: number; targetUrl?: string }
   ): Promise<void> {
     if (!cdpEndpoint) {
       throw new Error('CDP endpoint is required for CDP connection');
@@ -1539,7 +1539,24 @@ export class BrowserManager {
       }
 
       // Filter out pages with empty URLs, which can cause Playwright to hang
-      const allPages = contexts.flatMap((context) => context.pages()).filter((page) => page.url());
+      let allPages = contexts.flatMap((context) => context.pages()).filter((page) => page.url());
+
+      // If targetUrl is specified, filter pages by URL pattern
+      if (options?.targetUrl) {
+        const targetPattern = options.targetUrl.toLowerCase();
+        const matchingPages = allPages.filter((page) =>
+          page.url().toLowerCase().includes(targetPattern)
+        );
+
+        if (matchingPages.length === 0) {
+          throw new Error(
+            `No page found matching target URL pattern "${options.targetUrl}". ` +
+              `Available pages: ${allPages.map((p) => p.url()).join(', ')}`
+          );
+        }
+
+        allPages = matchingPages;
+      }
 
       if (allPages.length === 0) {
         throw new Error('No page found. Make sure the app has loaded content.');
